@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 {
-    "name": "CIT Mail Presence Guard (research preview)",
-    "summary": "Evaluate concurrent presence updates on WebSocket close",
-    "version": "20.0.1.0.0",
+    "name": "CIT Mail Presence Guard V2 (research preview)",
+    "summary": "Coordinate offline writes during threaded WebSocket shutdown",
+    "version": "20.0.2.0.0",
     "category": "Technical",
     "author": "connectitbg",
     "license": "LGPL-3",

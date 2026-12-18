@@ -1,54 +1,80 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-"""Experimental Odoo 20 adapter. Installation is intentionally disabled."""
+"""Odoo 20 ThreadedServer shutdown-only prototype. Installation stays disabled."""
 
 from functools import partial
+import logging
 
-from psycopg2.errors import SerializationFailure
-
-from odoo import api, models
-from odoo.addons.bus.tools.misc import acquire_cursor
-from odoo.http.retrying import MAX_TRIES_ON_CONCURRENCY_FAILURE
+from odoo import models
 from odoo.tools import SQL
 
-from .coordination import CloseRequest, Revision, closing, in_close, run_close
+from . import shutdown
+from .coordination import Revision, claim, close_event, closing, observe, release
 
 
+_logger = logging.getLogger(__name__)
 _OFFLINE = {"status": "offline"}
 
 
 def _revision(record):
-    # Primary-key lookup only. xmin and ctid are compared briefly for equality,
-    # never used as permanent identifiers or ordered as timestamps.
+    # This cursor uses REPEATABLE READ. A second SELECT can detect our own
+    # changes, but cannot see a later commit by an independent transaction.
     record.env.cr.execute(SQL(
         "SELECT user_id, guest_id, status, xmin::text, ctid::text "
         "FROM %s WHERE id = %s",
         SQL.identifier(record._table), record.id,
     ))
     row = record.env.cr.fetchone()
-    return Revision(*row) if row else None
+    return Revision(record.id, *row) if row else None
 
 
-def _apply(cursor, request):
-    env = api.Environment(cursor, request.observed.user_id, {})
-    presence = env["mail.presence"].sudo().browse(request.presence_id)
-    if _revision(presence) != request.observed:
-        return False
-    # Invoke the normal ORM chain, including the standard bus notifications.
-    return presence.write(_OFFLINE.copy())
-
-
-def _finish(request):
-    return run_close(
-        request, acquire_cursor, _apply,
-        SerializationFailure, MAX_TRIES_ON_CONCURRENCY_FAILURE,
+def _dirty(record):
+    return any(
+        record.id in ids
+        for field, ids in record.env.transaction.field_dirty.items()
+        if field.model_name == record._name
     )
+
+
+def _before_commit(record, native_write, event, seen, entry):
+    # Still inside the *original* WebSocket cursor. Its normal ORM flush
+    # drives notifications. No second cursor, manual commit or replay.
+    cr = record.env.cr
+    if shutdown.stopping() is not event:
+        peers = shutdown.Uncertain.CONTEXT
+    else:
+        peers = shutdown.peers(cr.dbname, seen.user_id)
+        if shutdown.stopping() is not event:
+            peers = shutdown.Uncertain.CONTEXT
+    if isinstance(peers, shutdown.Uncertain):
+        _logger.warning("Preserving presence during shutdown (reason=%s)", peers.value)
+        return
+    if peers is not shutdown.Peers.LAST:
+        _logger.debug("Skipping offline while another connection is %s", peers.name)
+        return
+    if _dirty(record):
+        _logger.info("Skipping offline with pending presence changes")
+        return
+    if _revision(record) != seen:
+        _logger.info("Skipping offline after a change in the close transaction")
+        return
+
+    # Reserve through the native flush and commit, including failures.
+    token = claim(entry)
+    if token is None:
+        _logger.info("Skipping duplicate offline or changed presence version")
+        return
+    cr.postrollback.add(partial(release, entry, token))
+    native_write(_OFFLINE.copy())
 
 
 class IrWebsocket(models.AbstractModel):
     _inherit = "ir.websocket"
 
     def _on_websocket_closed(self, cookies):
-        with closing(self.env.cr, self.env.uid):
+        event = shutdown.stopping()
+        if event is None:
+            return super()._on_websocket_closed(cookies)
+        with closing(self.env.cr, self.env.uid, event):
             return super()._on_websocket_closed(cookies)
 
 
@@ -57,31 +83,22 @@ class MailPresence(models.Model):
 
     def write(self, vals):
         env = self.env
-        if not (
-            vals == _OFFLINE
-            and env.su
-            and in_close(env.cr, env.uid)
-            and len(self) == 1
-            and isinstance(self.id, int)
-        ):
+        if vals != _OFFLINE or not env.su:
             return super().write(vals)
-
-        # A custom hook may already have modified this row in the same unit
-        # of work. Never separate those writes or flush the parent's cursor.
-        if any(self.id in ids for field, ids in env.transaction.field_dirty.items()
-               if field.model_name == self._name):
+        event = close_event(env.cr, env.uid)
+        if (event is None or len(self) != 1
+                or not isinstance(self.id, int) or _dirty(self)):
             return super().write(vals)
 
         seen = _revision(self)
         if not seen or seen.user_id != env.uid or seen.guest_id is not None:
             return super().write(vals)
-        if seen.status == _OFFLINE["status"]:
-            return True
-        if seen.status not in ("online", "away"):
+        if seen.status not in ("online", "away", "offline"):
             return super().write(vals)
 
-        # No recordset, session, cookie or elevated environment outlives the
-        # original transaction. Odoo clears this callback on rollback.
-        request = CloseRequest(env.cr.dbname, self.id, seen)
-        env.cr.postcommit.add(partial(_finish, request))
+        entry = observe(event, env.cr.dbname, seen)
+        if seen.status != _OFFLINE["status"]:
+            env.cr.precommit.add(partial(
+                _before_commit, self, super().write, event, seen, entry,
+            ))
         return True

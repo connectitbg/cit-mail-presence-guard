@@ -1,52 +1,74 @@
-# CIT Mail Presence Guard
+# CIT Mail Presence Guard V2
 
-[Български](README.bg.md) · [Code](cit_mail_presence_guard/models.py) · [Tests](checks/test_guard.py)
+[Български](README.bg.md) · [Odoo adapter](cit_mail_presence_guard/models.py) · [Socket checks](cit_mail_presence_guard/shutdown.py) · [Coordination](cit_mail_presence_guard/coordination.py) · [Tests](checks/test_guard.py)
 
-**Research preview for Odoo 20.0. Installation and automatic activation are disabled.** Only offline Python tests with synthetic records have run. This repository provides no assurance of compatibility with a running Odoo server.
+**Research preview 20.0.2.0.0 for Odoo 20.0.** The [manifest](cit_mail_presence_guard/__manifest__.py) disables installation and automatic activation. Verification covers synthetic Python tests and source review. Validation against a running Odoo server and PostgreSQL is still pending.
 
-## What fails
+V2 aims to prevent several WebSocket close handlers from marking the same user offline at the same time during a graceful shutdown. **If a qualifying close cannot be verified, the guard leaves the status alone and logs a warning.** The displayed status may remain stale until Odoo receives another presence update.
 
-Different WebSockets can share a single user presence. During a graceful shutdown, several independent transactions can try to mark the same row offline. PostgreSQL may abort one of them with SQLSTATE `40001` at repeatable read. A PostgreSQL error and the corresponding WebSocket traceback can describe the same failed write.
+## Why shutdown matters
 
-1. [The bus shutdown handler](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/websocket.py#L993-L1022) asks multiple sockets to close. [Termination](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/websocket.py#L543-L547) gives each close callback a cursor.
-2. [Mail's close hook](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/ir_websocket.py#L92-L100) assigns the offline status. [Presence constraints and write](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/mail_presence.py#L37-L56) associate each user or guest with a single row and notify changes.
-3. [Cursor exit](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/sql_db.py#L331-L337) can [flush and commit](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/sql_db.py#L554-L574) after the hook returns. Catching an exception only around the assignment misses a deferred failure. [Activity updates](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/mail_presence.py#L63-L94) have their own transaction handling.
+[ThreadedServer.stop](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/service/server.py#L533-L577) sets the stop event. The [bus shutdown handler](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/websocket.py#L993-L1022) asks multiple sockets to disconnect. Each [socket termination](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/websocket.py#L524-L547) marks the socket closed before calling the [mail hook](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/ir_websocket.py#L92-L100) with its own cursor. Several sockets can share [one presence row](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/mail_presence.py#L37-L56).
 
-## Prototype behavior
+Concurrent updates under [PostgreSQL repeatable read](https://www.postgresql.org/docs/17/transaction-iso.html) can cause a serialization failure (`40001`). The error may surface during a deferred flush. A database error and a WebSocket traceback can refer to the same write.
 
-* The inherited close method calls its parent once, with the original cookies. A scoped marker identifies this cursor and user. A context flag supplied by a client cannot activate it.
-* Intercept only a standard privileged, single-row write of `status=offline` for the same authenticated user during that call. Skip a redundant offline write. Guests, other users, pending changes, custom statuses and unrelated writes follow the original path.
-* Capture the primary key and a short-lived version from a parameterized SELECT. Register a callback after commit. A rollback clears it. No cookies or original recordsets are retained by the callback.
-* Serialize callbacks per database and presence ID within the process. Open a fresh transaction **after** acquiring the lock. Compare the row's owner, status, [xmin and ctid](https://www.postgresql.org/docs/17/ddl-system-columns.html) to the observed version. A missing or changed row cancels the stale update. Only the primary key identifies the row.
-* Use a regular ORM write for an unchanged row so the native notification code can run. On a serialization failure, [retry the entire fresh transaction](https://www.postgresql.org/docs/17/mvcc-serialization-failure-handling.html) up to [Odoo's attempt limit](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/http/retrying.py#L23). Surface exhausted retries, other errors and failures after commit. Never replay the original WebSocket handler.
+## How V2 handles a close
+
+1. Only a recognized `ThreadedServer` with its `stop_event` set enters the guard. On an ordinary disconnect the original handler runs directly. V2 calls the parent once with the original cookies.
+2. Within that call, the guard considers only a privileged, single-row `status=offline` write for the same cursor and authenticated user. Guest writes, custom statuses, extra fields, records already dirty at entry, and ordinary online and away updates retain Odoo's behavior.
+3. The first observed row version for the database and user is retained for that shutdown in this process. A read-only SELECT captures the ID, owner, guest, status and [xmin and ctid](https://www.postgresql.org/docs/17/ddl-system-columns.html). The last two are temporary change indicators. An already offline row needs no new write.
+4. During [precommit on the original cursor](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/sql_db.py#L295-L306), V2 checks the stop event and the process socket registry again. It requires a matching closed socket. An open or closing peer for the same user and database prevents this callback from writing. A changed row version or a pending local change also cancels the write.
+5. One callback can reserve the write for this user and database. It calls the native ORM so Odoo can send its usual notifications. Rollback releases the reservation. Skipped callbacks are never replayed. Database and notification errors propagate.
+
+V2 removes V1's extra transaction after commit. The guard opens no cursor, issues no SQL updates, and performs no manual commits or retries. Odoo's own [bus notification callback](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/models/bus.py#L148-L169) can still open a connection after commit.
+
+## Reading the warning
+
+The guard emits one `WARNING` per uncertain callback with a fixed reason code. Its message excludes identifiers, cookies, session contents and exception text.
+
+```text
+Preserving presence during shutdown (reason=registry_unavailable)
+```
+
+| Reason | What the guard observed |
+| --- | --- |
+| `shutdown_context_changed` | Shutdown ended or the stop event changed before the decision. |
+| `registry_unavailable` | The process socket registry was unavailable. |
+| `registry_snapshot_failed` | Reading the registry failed or the registry was replaced during the check. |
+| `state_api_unavailable` | The expected connection state definitions were unavailable or changed. |
+| `socket_metadata_unavailable` | The guard could not read required socket or session attributes. |
+| `unknown_socket_state` | A matching socket had an unrecognized state. |
+| `closed_socket_missing` | No closed socket matched both the database and user. |
+
+For recurring warnings, compare the installed sources with the reviewed files below and inspect overrides of `ir.websocket` and `mail.presence`. A confirmed active or closing peer is a routine skip logged at `DEBUG`. Duplicate claims and changed records are logged at `INFO`.
 
 ## Compatibility and limits
 
 | Area | Scope |
 | --- | --- |
-| Addon | `cit_mail_presence_guard` · `20.0.1.0.0` · LGPL-3.0-only |
-| Target | Odoo 20.0, single threaded-server process, PostgreSQL 17 at repeatable read |
-| Runtime imports | Odoo `bus`, `mail`, Odoo ORM and tools, psycopg2, Python standard library |
-| Offline checks | Python 3.12 standard library. No service, database, network or installation needed |
+| Addon | `cit_mail_presence_guard` · `20.0.2.0.0` · LGPL-3.0-only |
+| Target | Odoo 20.0, single-process `ThreadedServer`, PostgreSQL 17 at repeatable read |
+| Dependencies | Odoo `bus` and `mail`, ORM and tools, Python standard library. No extra Python packages |
 | Changes | No schema, cron, routes, access rules, core patches or server configuration |
+| Unverified | Gevent, multiple workers, other releases and third-party overrides |
 
-**Known trade-offs.** The hook runs on ordinary disconnects too. The new status becomes visible after the parent transaction commits. There is a gap if the process exits or a callback fails. Each eligible close costs extra reads and potentially an additional transaction. Other extensions may assume synchronous writes, depend on the original context, or have side effects when called twice. Review any custom close and presence overrides before considering installation.
+Coordination is process-local. Reading a private weak registry cannot atomically exclude a new connection. A later SELECT in the same snapshot may miss an independent commit. An external writer can still cause `40001`. A row rewrite can cause a conservative skip. If the winning transaction fails, an earlier duplicate will not retry it.
 
-The guard detects changes visible after its initial snapshot. It cannot infer whether a second socket is still active, or whether activity already visible in that snapshot belongs to a reconnect. A physical row rewrite can also cause a conservative skip. It does not coordinate locks across processes or prevent database logs from independent writers. Normal online and away polling remains unchanged. Gevent, multiple workers, guest-specific behavior, other releases and third-party extensions have no integration coverage.
+## Reproduce the offline checks
 
-## Run the offline checks
-
-From the repository root, run the first command for the synthetic suite. The optional second command compares nine source files from a local Odoo checkout with [the reviewed upstream revision](https://github.com/odoo/odoo/commit/584274055470c2b7c068658e8ac4aaef51cce558). It reads files only. A changed or missing file returns a nonzero exit code and warrants review. Matching files alone cannot validate runtime behavior.
+Use Python 3.12 from the repository root. The first command runs synthetic tests with in-memory stand-ins for sockets, cursors, ORM and notifications. It needs no network or server. The optional second command reads an existing Odoo source directory containing `addons/` and `odoo/`.
 
 ```sh
 python -B -m unittest discover -s checks -p "test_*.py" -v
 python -B checks/check_source.py /path/to/odoo
 ```
 
-The tests exercise the adapter using fake cursors and native-write stand-ins. They cover competing closes, independent keys, rollback, newer activity, reuse of IDs, retry exhaustion, late notification failures and scope isolation. They do not execute SQL or deliver bus events.
+The tests cover overlapping closes, different users and databases, reconnects, changes within one second, rollback, notification failures, uncertainty and log contents. They simulate database conflicts without executing SQL or sending real bus events.
 
-## Evidence needed before release
+The source check compares [11 files](checks/reviewed.json) with [the reviewed upstream revision](https://github.com/odoo/odoo/commit/584274055470c2b7c068658e8ac4aaef51cce558) after normalizing CRLF. Missing or changed files produce a nonzero exit code. Matching files alone cannot validate runtime behavior.
 
-In an explicitly authorized integration run, compare one socket with two to four independent sockets for the same user, plus unrelated users and guests. Verify the last disconnect, a still-active client, rapid reconnects, native notifications, chat, automatic refresh, shutdown latency, connection usage and errors in both Odoo and PostgreSQL. Recheck installed overrides and source drift after upgrades. Installation should remain disabled pending those results.
+## Before enabling installation
 
-[LGPL version 3](LICENSE) incorporates [GPL version 3](COPYING). Independent project. No affiliation with Odoo S.A.
+A separate integration run still needs to compare normal disconnects and shutdowns with one to four sockets per user, unrelated users and guests. Verify active peers, rapid reconnects, real notifications, chat, automatic refresh, shutdown time, pool usage and both Odoo and PostgreSQL logs. Recheck private APIs and installed overrides after an upgrade.
+
+[LGPL version 3](LICENSE) incorporates [GPL version 3](COPYING). Independent project with no affiliation to Odoo S.A.
