@@ -1,8 +1,23 @@
-# CIT Mail Presence Guard V2
+# CIT Mail Presence Guard V3
 
-[Български](README.bg.md) · [Odoo adapter](cit_mail_presence_guard/models.py) · [Socket checks](cit_mail_presence_guard/shutdown.py) · [Coordination](cit_mail_presence_guard/coordination.py) · [Tests](checks/test_guard.py)
+[Български](README.bg.md) · [Live updates](cit_mail_presence_guard/live.py) · [Shutdown](cit_mail_presence_guard/models.py) · [Tests](checks/test_live.py)
 
-**Research preview 20.0.2.0.0 for Odoo 20.0.** The [manifest](cit_mail_presence_guard/__manifest__.py) disables installation and automatic activation. Verification covers synthetic Python tests and source review. Validation against a running Odoo server and PostgreSQL is still pending.
+**Research preview 20.0.3.0.0 for Odoo 20.0.** The [manifest](cit_mail_presence_guard/__manifest__.py) disables installation and automatic activation. Verification covers synthetic Python tests and source review. Validation against a running Odoo server and PostgreSQL is still pending.
+
+## Live updates in V3
+
+[Odoo's presence handler](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/mail/models/mail_presence.py#L62-L94) handles concurrency errors inside its own transaction. A normal return alone does not establish a successful update. [V3](cit_mail_presence_guard/live.py) observes the [cursor's commit and rollback hooks](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/sql_db.py#L554-L601) and leaves the transaction boundary and notifications with Odoo.
+
+1. For each database, actor type and actor ID, the [local queue](cit_mail_presence_guard/coalescing.py) keeps one running observation and at most one newer observation. Queued data contain only immutable timestamps and diagnostic metadata. The submitting request retains its own cursor and ORM environment. The owner processes the newer observation after a known transaction outcome. A direct call to `_update_presence` outside the dedicated handler keeps its native behavior.
+2. Before reading the presence, each attempt requests a [nonblocking transaction lock](https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS) on the current cursor. Its keys are the presence relation OID and the signed user or guest ID. A busy key skips this event immediately. The next regular update can refresh the status.
+3. On a confirmed concurrency rollback of an existing row, one further attempt is possible after the native handler returns. It checks the lock, row identity, timestamps and status again. A superseding observation takes precedence. Uncertain outcomes, creation failures, pending ORM changes or existing precommit work prevent a retry. The guard never replays the outer request.
+4. [Activity checks](cit_mail_presence_guard/activity.py) preserve the original activity time and use Odoo's inactivity threshold. Stale, ambiguous or delayed observations crossing the threshold are skipped. A queued or retried observation cannot reopen a closed row. A new connection can update it normally.
+
+[Diagnostic records](cit_mail_presence_guard/diagnostics.py) use the logger timestamp, event tag, source, short-lived socket tag when available, database backend PID, attempt and outcome. No user ID, guest ID, database name, IP, cookie or message is added to the diagnostic payload. DEBUG includes the ordinary path. INFO includes skips and retry results. WARNING includes rollbacks and uncertain outcomes. `committed_without_update` means the transaction ended without applying the observation. A commit alone does not prove delivery of a chat notification.
+
+The [comparison](checks/test_comparison.py) forces three overlaps in memory. The [race tests](checks/test_races.py) model two separate worker queues with a shared lock table. The [process test](checks/test_workers.py) exercises two Python processes using a local semaphore for a single simulated database key. Real SQL, Odoo workers, bus delivery and shutdown behavior need separate integration checks. An advisory lock coordinates cooperating writers only. Odoo may have taken a snapshot earlier in the request. This guard cannot guarantee the absence of serialization failures.
+
+## Existing V2 shutdown protection
 
 V2 aims to prevent several WebSocket close handlers from marking the same user offline at the same time during a graceful shutdown. **If a qualifying close cannot be verified, the guard leaves the status alone and logs a warning.** The displayed status may remain stale until Odoo receives another presence update.
 
@@ -20,7 +35,7 @@ Concurrent updates under [PostgreSQL repeatable read](https://www.postgresql.org
 4. During [precommit on the original cursor](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/odoo/sql_db.py#L295-L306), V2 checks the stop event and the process socket registry again. It requires a matching closed socket. An open or closing peer for the same user and database prevents this callback from writing. A changed row version or a pending local change also cancels the write.
 5. One callback can reserve the write for this user and database. It calls the native ORM so Odoo can send its usual notifications. Rollback releases the reservation. Skipped callbacks are never replayed. Database and notification errors propagate.
 
-V2 removes V1's extra transaction after commit. The guard opens no cursor, issues no SQL updates, and performs no manual commits or retries. Odoo's own [bus notification callback](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/models/bus.py#L148-L169) can still open a connection after commit.
+V2 removes V1's extra transaction after commit. This shutdown path opens no cursor, issues no SQL updates, and performs no manual commits or retries. Odoo's own [bus notification callback](https://github.com/odoo/odoo/blob/584274055470c2b7c068658e8ac4aaef51cce558/addons/bus/models/bus.py#L148-L169) can still open a connection after commit.
 
 ## Reading the warning
 
@@ -46,15 +61,15 @@ For recurring warnings, compare the installed sources with the reviewed files be
 
 | Area | Scope |
 | --- | --- |
-| Addon | `cit_mail_presence_guard` · `20.0.2.0.0` · LGPL-3.0-only |
+| Addon | `cit_mail_presence_guard` · `20.0.3.0.0` · LGPL-3.0-only |
 | Target | Odoo 20.0, single-process `ThreadedServer`, PostgreSQL 17 at repeatable read |
 | Dependencies | Odoo `bus` and `mail`, ORM and tools, Python standard library. No extra Python packages |
 | Changes | No schema, cron, routes, access rules, core patches or server configuration |
 | Unverified | Gevent, multiple workers, other releases and third-party overrides |
 
-Coordination is process-local. Reading a private weak registry cannot atomically exclude a new connection. A later SELECT in the same snapshot may miss an independent commit. An external writer can still cause `40001`. A row rewrite can cause a conservative skip. If the winning transaction fails, an earlier duplicate will not retry it.
+V2 close coordination is process-local. Reading a private weak registry cannot atomically exclude a new connection. A later SELECT in the same snapshot may miss an independent commit. An external writer can still cause `40001`. A row rewrite can cause a conservative skip. If the winning transaction fails, an earlier duplicate will not retry it.
 
-## Reproduce the offline checks
+## Reproduce the local checks
 
 Use Python 3.12 from the repository root. The first command runs synthetic tests with in-memory stand-ins for sockets, cursors, ORM and notifications. It needs no network or server. The optional second command reads an existing Odoo source directory containing `addons/` and `odoo/`.
 

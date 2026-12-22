@@ -2,6 +2,8 @@
 """In-memory substitutes for the Odoo hooks. No server, network or database."""
 
 from collections import deque
+from contextvars import ContextVar
+from datetime import datetime
 from enum import IntEnum, auto
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -25,6 +27,8 @@ class SQL:
     def __init__(self, query, table, row_id):
         if not query.startswith("SELECT ") or table != PresenceBase._table:
             raise AssertionError("Unexpected SQL")
+        self.query = query
+        self.table = table
         self.row_id = row_id
 
     @staticmethod
@@ -79,15 +83,21 @@ class Socket:
         bus._websocket_instances.add(self)
 
 
-bus = SimpleNamespace(ConnectionState=ConnectionState, _websocket_instances=WeakSet())
+bus = SimpleNamespace(ConnectionState=ConnectionState, _websocket_instances=WeakSet(),
+                      wsrequest_var=ContextVar("wsrequest"))
 service = SimpleNamespace(ThreadedServer=ThreadedServer, server=None)
 
 
-def load_adapter():
+def load_package():
     fake = {
         "odoo": SimpleNamespace(
+            api=SimpleNamespace(model=lambda method: method),
+            fields=SimpleNamespace(Datetime=SimpleNamespace(now=datetime.now)),
             models=SimpleNamespace(AbstractModel=WebsocketBase, Model=PresenceBase),
         ),
+        "odoo.http": SimpleNamespace(request=False),
+        "odoo.sql_db": SimpleNamespace(PG_CONCURRENCY_EXCEPTIONS_TO_RETRY=(Conflict,)),
+        "odoo.addons.mail.models.mail_presence": SimpleNamespace(AWAY_TIMER=30),
         "odoo.tools": SimpleNamespace(SQL=SQL),
         "odoo.addons.bus": SimpleNamespace(websocket=bus),
         "odoo.service": SimpleNamespace(server=service),
@@ -97,7 +107,12 @@ def load_adapter():
     fake[spec.name] = package
     with patch.dict(sys.modules, fake):
         spec.loader.exec_module(package)
-        return package.models, package.coordination, package.shutdown
+        return package
+
+
+def load_adapter():
+    package = load_package()
+    return package.models, package.coordination, package.shutdown
 
 
 class Callbacks(deque):
